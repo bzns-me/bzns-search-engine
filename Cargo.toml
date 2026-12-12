@@ -1,6 +1,6 @@
 [package]
 name = "bzns-search"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "A full-text index behind a line protocol, the engine of the bzns plugin search"
 repository = "https://github.com/bzns-me/bzns-search-engine"

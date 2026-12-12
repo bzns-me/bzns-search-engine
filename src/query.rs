@@ -43,8 +43,32 @@ fn boosted(query: Box<dyn Query>, boost: Score) -> Box<dyn Query> {
     Box::new(BoostQuery::new(query, boost))
 }
 
+/// Where a word is looked for: a field of the entry, or one of its named fields.
+#[derive(Clone)]
+enum Place {
+    Own(Field),
+    Named(Field, String),
+}
+
+impl Place {
+    fn term(&self, text: &str) -> Term {
+        match self {
+            Place::Own(field) => Term::from_field_text(*field, text),
+            Place::Named(field, name) => {
+                let mut term = Term::from_field_json_path(*field, name, false);
+                term.append_type_and_str(text);
+                term
+            }
+        }
+    }
+}
+
 fn term(field: Field, text: &str) -> Box<dyn Query> {
     Box::new(TermQuery::new(Term::from_field_text(field, text), IndexRecordOption::WithFreqs))
+}
+
+fn found(place: &Place, text: &str) -> Box<dyn Query> {
+    Box::new(TermQuery::new(place.term(text), IndexRecordOption::WithFreqs))
 }
 
 /// A condition that narrows the hits and says nothing of their order.
@@ -59,7 +83,7 @@ fn any_of(field: Field, values: &[String]) -> Box<dyn Query> {
 
 /// The fields a clause looks in: as written with their weight, and their stemmed twins.
 struct Scope {
-    plain: Vec<(Field, Score)>,
+    plain: Vec<(Place, Score)>,
     stemmed: Vec<(Field, Score)>,
 }
 
@@ -67,14 +91,20 @@ fn scope(engine: &Engine, field: &str) -> Result<Scope, String> {
     let f = &engine.fields;
     Ok(match field {
         "" | "any" => Scope {
-            plain: vec![(f.title, 3.0), (f.body, 1.0), (f.from, 2.0), (f.to, 0.6), (f.attachments, 1.5)],
+            plain: vec![
+                (Place::Own(f.title), 3.0),
+                (Place::Own(f.body), 1.0),
+                (Place::Own(f.by), 2.0),
+                (Place::Own(f.fields_text), 1.2),
+            ],
             stemmed: vec![(f.title_stem, 2.0), (f.body_stem, 0.7)],
         },
-        "title" => Scope { plain: vec![(f.title, 1.0)], stemmed: vec![(f.title_stem, 0.7)] },
-        "body" => Scope { plain: vec![(f.body, 1.0)], stemmed: vec![(f.body_stem, 0.7)] },
-        "from" => Scope { plain: vec![(f.from, 1.0)], stemmed: vec![] },
-        "to" => Scope { plain: vec![(f.to, 1.0)], stemmed: vec![] },
-        "attachments" => Scope { plain: vec![(f.attachments, 1.0)], stemmed: vec![] },
+        "title" => Scope { plain: vec![(Place::Own(f.title), 1.0)], stemmed: vec![(f.title_stem, 0.7)] },
+        "body" => Scope { plain: vec![(Place::Own(f.body), 1.0)], stemmed: vec![(f.body_stem, 0.7)] },
+        "by" => Scope { plain: vec![(Place::Own(f.by), 1.0)], stemmed: vec![] },
+        named if crate::index::field_name(named) => {
+            Scope { plain: vec![(Place::Named(f.fields, named.to_string()), 1.0)], stemmed: vec![] }
+        }
         other => return Err(format!("clause.field: {other}")),
     })
 }
@@ -83,15 +113,15 @@ fn scope(engine: &Engine, field: &str) -> Result<Scope, String> {
 /// where the person is still typing it.
 fn word(scope: &Scope, plain: &str, stem: Option<&String>, fuzzy: bool, prefix: bool) -> Box<dyn Query> {
     let mut any: Vec<Clause> = vec![];
-    for (field, weight) in &scope.plain {
-        any.push((Occur::Should, boosted(term(*field, plain), *weight)));
+    for (place, weight) in &scope.plain {
+        any.push((Occur::Should, boosted(found(place, plain), *weight)));
         let letters = plain.chars().count();
         if fuzzy && letters >= FUZZY_FROM && plain.chars().any(char::is_alphabetic) {
-            let loose = FuzzyTermQuery::new(Term::from_field_text(*field, plain), 1, true);
+            let loose = FuzzyTermQuery::new(place.term(plain), 1, true);
             any.push((Occur::Should, boosted(Box::new(loose), weight * 0.2)));
         }
         if prefix && letters >= 2 {
-            let begins = FuzzyTermQuery::new_prefix(Term::from_field_text(*field, plain), 0, true);
+            let begins = FuzzyTermQuery::new_prefix(place.term(plain), 0, true);
             any.push((Occur::Should, boosted(Box::new(begins), weight * 0.5)));
         }
     }
@@ -105,11 +135,11 @@ fn word(scope: &Scope, plain: &str, stem: Option<&String>, fuzzy: bool, prefix: 
 
 fn phrase(scope: &Scope, words: &[String]) -> Box<dyn Query> {
     let mut any: Vec<Clause> = vec![];
-    for (field, weight) in &scope.plain {
+    for (place, weight) in &scope.plain {
         let query: Box<dyn Query> = if words.len() == 1 {
-            term(*field, &words[0])
+            found(place, &words[0])
         } else {
-            Box::new(PhraseQuery::new(words.iter().map(|w| Term::from_field_text(*field, w)).collect()))
+            Box::new(PhraseQuery::new(words.iter().map(|w| place.term(w)).collect()))
         };
         any.push((Occur::Should, boosted(query, *weight)));
     }
@@ -273,19 +303,19 @@ pub fn run(engine: &Engine, request: &Value) -> Result<Value, String> {
         let in_title = title_snippets.snippet(title);
         let title_marks = if in_title.fragment() == title { marks(title, in_title.highlighted()) } else { vec![] };
         let data: Value = serde_json::from_str(first(&doc, f.data)).unwrap_or(Value::Null);
+        let fields: Value = serde_json::from_str(first(&doc, f.fields_kept)).unwrap_or_else(|_| json!({}));
         out.push(json!({
             "id": first(&doc, f.id),
             "score": score,
             "source": first(&doc, f.source),
             "channel": first(&doc, f.channel),
             "kind": first(&doc, f.kind),
-            "thread": first(&doc, f.thread),
+            "group": first(&doc, f.group),
             "title": title,
             "titleMarks": title_marks,
-            "from": first(&doc, f.from),
-            "to": first(&doc, f.to),
+            "by": first(&doc, f.by),
+            "fields": fields,
             "date": doc.get_first(f.date).and_then(|v| v.as_i64()).unwrap_or(0),
-            "attachments": every(&doc, f.attachments),
             "tags": every(&doc, f.tags),
             "snippet": snippet,
             "data": data,

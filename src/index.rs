@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -5,7 +6,8 @@ use serde_json::{json, Value};
 use tantivy::collector::Count;
 use tantivy::query::{AllQuery, BooleanQuery, Occur, Query, TermQuery};
 use tantivy::schema::{
-    Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, FAST, INDEXED, STORED, STRING,
+    Field, IndexRecordOption, JsonObjectOptions, OwnedValue, Schema, TextFieldIndexing, TextOptions, FAST, INDEXED,
+    STORED, STRING,
 };
 use tantivy::tokenizer::{
     AsciiFoldingFilter, Language, LowerCaser, RemoveLongFilter, SimpleTokenizer, Stemmer, TextAnalyzer,
@@ -14,7 +16,7 @@ use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Te
 
 /// Raised whenever the fields or the tokenizers change: an index of another version is dropped
 /// and its caller fills it again.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Text as written, lower case and without diacritics.
 pub const FOLD: &str = "fold";
@@ -29,16 +31,17 @@ pub struct Fields {
     pub source: Field,
     pub channel: Field,
     pub kind: Field,
-    pub thread: Field,
+    pub group: Field,
     pub tags: Field,
     pub date: Field,
     pub title: Field,
     pub title_stem: Field,
     pub body: Field,
     pub body_stem: Field,
-    pub from: Field,
-    pub to: Field,
-    pub attachments: Field,
+    pub by: Field,
+    pub fields: Field,
+    pub fields_text: Field,
+    pub fields_kept: Field,
     pub data: Field,
 }
 
@@ -69,16 +72,25 @@ fn schema() -> (Schema, Fields) {
         source: b.add_text_field("source", STRING | STORED | FAST),
         channel: b.add_text_field("channel", STRING | STORED | FAST),
         kind: b.add_text_field("kind", STRING | STORED | FAST),
-        thread: b.add_text_field("thread", STRING | STORED),
+        group: b.add_text_field("group", STRING | STORED),
         tags: b.add_text_field("tags", STRING | STORED),
         date: b.add_i64_field("date", INDEXED | STORED | FAST),
         title: b.add_text_field("title", text(FOLD, true)),
         title_stem: b.add_text_field("title_stem", text(STEM, false)),
         body: b.add_text_field("body", text(FOLD, true)),
         body_stem: b.add_text_field("body_stem", text(STEM, false)),
-        from: b.add_text_field("from", text(FOLD, true)),
-        to: b.add_text_field("to", text(FOLD, true)),
-        attachments: b.add_text_field("attachments", text(FOLD, true)),
+        by: b.add_text_field("by", text(FOLD, true)),
+        fields: b.add_json_field(
+            "fields",
+            JsonObjectOptions::default().set_indexing_options(
+                TextFieldIndexing::default()
+                    .set_tokenizer(FOLD)
+                    .set_index_option(IndexRecordOption::WithFreqsAndPositions),
+            ),
+        ),
+        // Every named field once more as one text, for a word asked of no field in particular.
+        fields_text: b.add_text_field("fields_text", text(FOLD, false)),
+        fields_kept: b.add_text_field("fields_kept", STORED),
         data: b.add_text_field("data", STORED),
     };
     (b.build(), fields)
@@ -115,6 +127,15 @@ fn strings(value: &Value, key: &str) -> Vec<String> {
         Some(Value::String(one)) => vec![one.clone()],
         _ => vec![],
     }
+}
+
+/// A field's name: a lowercase letter, then lowercase letters, digits, `_` and `-`, so that it
+/// is a word of a query and never one of the entry's own fields by another spelling.
+pub fn field_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase())
+        && name.len() <= 40
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
 fn cut(text: &str, limit: usize) -> &str {
@@ -173,7 +194,7 @@ impl Engine {
             doc.add_text(f.source, string(entry, "source"));
             doc.add_text(f.channel, string(entry, "channel"));
             doc.add_text(f.kind, string(entry, "kind"));
-            doc.add_text(f.thread, string(entry, "thread"));
+            doc.add_text(f.group, string(entry, "group"));
             for tag in strings(entry, "tags") {
                 doc.add_text(f.tags, tag);
             }
@@ -184,10 +205,31 @@ impl Engine {
             let body = cut(string(entry, "body"), BODY_LIMIT);
             doc.add_text(f.body, body);
             doc.add_text(f.body_stem, body);
-            doc.add_text(f.from, string(entry, "from"));
-            doc.add_text(f.to, strings(entry, "to").join(", "));
-            for name in strings(entry, "attachments") {
-                doc.add_text(f.attachments, name);
+            doc.add_text(f.by, string(entry, "by"));
+            if let Some(Value::Object(named)) = entry.get("fields") {
+                let mut object = BTreeMap::new();
+                let mut kept = serde_json::Map::new();
+                for name in named.keys() {
+                    if !field_name(name) {
+                        return Err(format!("doc.field: {name}"));
+                    }
+                    let values = strings(&entry["fields"], name);
+                    if values.is_empty() {
+                        continue;
+                    }
+                    for one in &values {
+                        doc.add_text(f.fields_text, one);
+                    }
+                    object.insert(
+                        name.clone(),
+                        OwnedValue::Array(values.iter().cloned().map(OwnedValue::Str).collect()),
+                    );
+                    kept.insert(name.clone(), Value::from(values));
+                }
+                if !object.is_empty() {
+                    doc.add_object(f.fields, object);
+                    doc.add_text(f.fields_kept, Value::Object(kept).to_string());
+                }
             }
             if let Some(data) = entry.get("data") {
                 doc.add_text(f.data, data.to_string());

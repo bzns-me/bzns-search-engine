@@ -71,20 +71,21 @@ fn filled(name: &str) -> Engine {
     assert_eq!(hello["ready"], json!(true));
     assert_eq!(hello["fresh"], json!(true));
     let put = engine.ask(json!({ "op": "put", "docs": [
-        { "id": "m1", "source": "email", "channel": "c1", "kind": "mail", "thread": "t1",
+        { "id": "m1", "source": "email", "channel": "c1", "kind": "mail", "group": "t1",
           "title": "Rechnung 4711 für Oktober",
           "body": "Hallo Anna, anbei die Rechnungen für den Oktober. Viele Grüße Max",
-          "from": "Max Müller <max@firma.example>", "to": ["anna@example.org"], "date": NOW - 3 * DAY,
-          "attachments": ["Rechnung-4711.pdf"], "tags": ["inbox", "attachment"], "data": { "href": "/m1" } },
-        { "id": "m2", "source": "email", "channel": "c1", "kind": "mail", "thread": "t2",
+          "by": "Max Müller <max@firma.example>", "date": NOW - 3 * DAY,
+          "fields": { "to": ["anna@example.org"], "attachments": ["Rechnung-4711.pdf", "Lieferschein.pdf"] },
+          "tags": ["inbox", "attachment"], "data": { "href": "/m1" } },
+        { "id": "m2", "source": "email", "channel": "c1", "kind": "mail", "group": "t2",
           "title": "Angebot Solaranlage",
           "body": "Wir gewähren Ihnen einen Rabatt von 10 Prozent auf die Anlage.",
-          "from": "Vertrieb <sales@wasser.example>", "to": ["anna@example.org"], "date": NOW - 400 * DAY,
+          "by": "Vertrieb <sales@wasser.example>", "fields": { "to": "anna@example.org" }, "date": NOW - 400 * DAY,
           "tags": ["inbox"] },
         { "id": "n1", "source": "chat", "channel": "c2", "kind": "message",
-          "body": "Die Rechnung von Max ist bezahlt, das Angebot nehmen wir an.", "from": "anna", "date": NOW - 3600 },
+          "body": "Die Rechnung von Max ist bezahlt, das Angebot nehmen wir an.", "by": "anna", "date": NOW - 3600 },
         { "id": "n2", "source": "chat", "channel": "c3", "kind": "message",
-          "body": "privat: Rechnung Werkstatt", "from": "anna", "date": NOW - 7200 },
+          "body": "privat: Rechnung Werkstatt", "by": "anna", "fields": { "assignee": "Carla Weber" }, "date": NOW - 7200 },
     ]}));
     assert_eq!(put["put"], json!(4));
     assert_eq!(engine.ask(json!({ "op": "commit" }))["docs"], json!(4));
@@ -103,7 +104,7 @@ fn finds_words_stems_typos_and_beginnings() {
     assert_eq!(e.find(json!({ "clauses": [{ "text": "sola" }], "prefix": true })), ["m2"]);
     assert!(e.find(json!({ "clauses": [{ "text": "sola" }] })).is_empty());
     // Without diacritics.
-    assert_eq!(e.find(json!({ "clauses": [{ "field": "from", "text": "muller" }] })), ["m1"]);
+    assert_eq!(e.find(json!({ "clauses": [{ "field": "by", "text": "muller" }] })), ["m1"]);
     e.close();
 }
 
@@ -111,7 +112,7 @@ fn finds_words_stems_typos_and_beginnings() {
 fn narrows_by_fields_tags_dates_and_channels() {
     let mut e = filled("narrow");
     assert_eq!(
-        e.find(json!({ "clauses": [{ "field": "from", "text": "max" }, { "text": "oktober" }], "tags": ["attachment"] })),
+        e.find(json!({ "clauses": [{ "field": "by", "text": "max" }, { "text": "oktober" }], "tags": ["attachment"] })),
         ["m1"]
     );
     assert_eq!(e.find(json!({ "clauses": [{ "field": "attachments", "text": "4711" }] })), ["m1"]);
@@ -144,7 +145,12 @@ fn counts_marks_and_gives_data_back() {
     let hit = &answer["hits"][0];
     assert_eq!(hit["data"], json!({ "href": "/m1" }));
     assert_eq!(hit["titleMarks"], json!([[0, 8]]));
-    assert_eq!(hit["attachments"], json!(["Rechnung-4711.pdf"]));
+    assert_eq!(hit["by"], json!("Max Müller <max@firma.example>"));
+    assert_eq!(hit["group"], json!("t1"));
+    assert_eq!(
+        hit["fields"],
+        json!({ "attachments": ["Rechnung-4711.pdf", "Lieferschein.pdf"], "to": ["anna@example.org"] })
+    );
     let status = e.ask(json!({ "op": "status" }));
     assert_eq!(status["sources"], json!({ "chat": 2, "email": 2 }));
     e.close();
@@ -168,4 +174,28 @@ fn replaces_deletes_and_keeps_across_starts() {
     assert!(again.ask(json!({ "op": "nonsense" }))["error"].is_string());
     let dir = again.close();
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn finds_in_named_fields() {
+    let mut e = filled("fields");
+    // A field any source may name, asked by its name.
+    assert_eq!(e.find(json!({ "clauses": [{ "field": "assignee", "text": "weber" }] })), ["n2"]);
+    assert_eq!(e.find(json!({ "clauses": [{ "field": "assignee", "text": "webre" }] })), ["n2"]);
+    assert_eq!(e.find(json!({ "clauses": [{ "field": "assignee", "text": "car" }], "prefix": true })), ["n2"]);
+    assert_eq!(e.find(json!({ "clauses": [{ "field": "assignee", "text": "carla weber", "phrase": true }] })), ["n2"]);
+    assert!(e.find(json!({ "clauses": [{ "field": "assignee", "text": "weber carla", "phrase": true }] })).is_empty());
+    // Not found under another field's name.
+    assert!(e.find(json!({ "clauses": [{ "field": "to", "text": "weber" }] })).is_empty());
+    assert_eq!(e.find(json!({ "clauses": [{ "field": "to", "text": "anna" }], "sort": "date" })), ["m1", "m2"]);
+    assert_eq!(e.find(json!({ "clauses": [{ "field": "attachments", "text": "lieferschein" }] })), ["m1"]);
+    // A word asked of no field finds a named field's text too.
+    assert_eq!(e.find(json!({ "clauses": [{ "text": "lieferschein" }] })), ["m1"]);
+    assert_eq!(e.find(json!({ "clauses": [{ "text": "carla" }] })), ["n2"]);
+    // A name that is no word of a query is refused, in an entry and in a clause.
+    let bad = e.ask(json!({ "op": "put", "docs": [{ "id": "x", "fields": { "Not A Name": "v" } }] }));
+    assert_eq!(bad["error"], json!("doc.field: Not A Name"));
+    let asked = e.ask(json!({ "op": "query", "clauses": [{ "field": "a.b", "text": "v" }] }));
+    assert_eq!(asked["error"], json!("clause.field: a.b"));
+    e.close();
 }

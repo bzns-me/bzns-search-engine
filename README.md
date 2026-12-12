@@ -30,16 +30,17 @@ says that the index starts empty (a new folder, or a schema of another version).
 | `source` | who wrote it (`email`, `chat`) |
 | `channel` | where it lies; what a query's `channels` and `not_channels` name |
 | `kind` | what it is (`mail`, `message`) |
-| `thread` | entries that belong together, or empty |
+| `group` | entries that belong together and that a caller may fold into one hit, or empty |
 | `title`, `body` | its text; `body` is kept up to 400,000 bytes |
-| `from`, `to` | names and addresses, `to` a list |
+| `by` | who wrote or made it: a name, an address |
 | `date` | seconds since 1970 |
-| `attachments` | names of attached files, a list |
+| `fields` | further texts to find it by, under names the source chooses: `{"to": ["…"], "assignee": "…"}`, each a text or a list of texts. A name is a lowercase letter followed by lowercase letters, digits, `_` and `-`, at most 40 characters |
 | `tags` | exact words to filter by (`unread`, `attachment`), a list |
 | `data` | any JSON, given back with a hit as it was |
 
-`title`, `body`, `from`, `to` and `attachments` are searched as written (lower case, without
-diacritics); `title` and `body` also by their German stem.
+`title`, `body`, `by` and every named field are searched as written (lower case, without
+diacritics); `title` and `body` also by their German stem. The index knows no source's fields
+by name: what a mail calls `to` and a card calls `assignee` are named fields alike.
 
 ## Requests
 
@@ -61,7 +62,7 @@ diacritics); `title` and `body` also by their German stem.
 
 | Field | |
 |---|---|
-| `clauses` | a list of `{text, field?, phrase?, not?}`; every word of every clause must be found. `field` is `any` (default), `title`, `body`, `from`, `to` or `attachments`; `phrase` asks for the words in this order; `not` leaves out what matches |
+| `clauses` | a list of `{text, field?, phrase?, not?}`; every word of every clause must be found. `field` is `any` (default: title, body, `by` and every named field), `title`, `body`, `by`, or the name of a named field; `phrase` asks for the words in this order; `not` leaves out what matches |
 | `prefix` | the last word of the last clause is still being typed: it also matches as a beginning |
 | `fuzzy` | words of five letters and more also match with one letter changed (default `true`) |
 | `sources`, `kinds`, `channels` | only entries of one of these |
@@ -73,7 +74,7 @@ diacritics); `title` and `body` also by their German stem.
 | `limit`, `offset` | the page: at most 200 hits, 20 by default |
 | `facets` | also count the hits of each kind and channel, without the query's own `kinds` and `channels` |
 
-The answer: `{"total":n,"hits":[…],"kinds":{…},"channels":{…}}`. A hit holds the entry's fields (`to` as one text, its parts joined by a comma)
+The answer: `{"total":n,"hits":[…],"kinds":{…},"channels":{…}}`. A hit holds the entry's fields
 but its `body`, its `score`, `titleMarks` and `snippet: {text, marks}`: a piece of the body
 around what was found. Marks are `[start, end]` pairs in UTF-16 units of the text they belong to.
 
