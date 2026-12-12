@@ -1,0 +1,171 @@
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+use serde_json::{json, Value};
+
+const NOW: i64 = 1_797_000_000;
+const DAY: i64 = 86_400;
+
+struct Engine {
+    child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    dir: std::path::PathBuf,
+    next: u64,
+}
+
+impl Engine {
+    fn start(name: &str) -> (Engine, Value) {
+        let dir = std::env::temp_dir().join(format!("bzns-search-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Engine::open(dir)
+    }
+
+    fn open(dir: std::path::PathBuf) -> (Engine, Value) {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_bzns-search"))
+            .arg("--index")
+            .arg(&dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        let mut engine = Engine { child, input, output, dir, next: 0 };
+        let hello = engine.read();
+        (engine, hello)
+    }
+
+    fn read(&mut self) -> Value {
+        let mut line = String::new();
+        self.output.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn ask(&mut self, mut request: Value) -> Value {
+        self.next += 1;
+        request["id"] = json!(self.next);
+        writeln!(self.input, "{request}").unwrap();
+        let answer = self.read();
+        assert_eq!(answer["id"], json!(self.next), "{answer}");
+        answer
+    }
+
+    fn find(&mut self, mut request: Value) -> Vec<String> {
+        request["op"] = json!("query");
+        request["now"] = json!(NOW);
+        let answer = self.ask(request);
+        assert!(answer.get("error").is_none(), "{answer}");
+        answer["hits"].as_array().unwrap().iter().map(|h| h["id"].as_str().unwrap().to_string()).collect()
+    }
+
+    fn close(mut self) -> std::path::PathBuf {
+        drop(self.input);
+        self.child.wait().unwrap();
+        self.dir
+    }
+}
+
+fn filled(name: &str) -> Engine {
+    let (mut engine, hello) = Engine::start(name);
+    assert_eq!(hello["ready"], json!(true));
+    assert_eq!(hello["fresh"], json!(true));
+    let put = engine.ask(json!({ "op": "put", "docs": [
+        { "id": "m1", "source": "email", "channel": "c1", "kind": "mail", "thread": "t1",
+          "title": "Rechnung 4711 für Oktober",
+          "body": "Hallo Anna, anbei die Rechnungen für den Oktober. Viele Grüße Max",
+          "from": "Max Müller <max@firma.example>", "to": ["anna@example.org"], "date": NOW - 3 * DAY,
+          "attachments": ["Rechnung-4711.pdf"], "tags": ["inbox", "attachment"], "data": { "href": "/m1" } },
+        { "id": "m2", "source": "email", "channel": "c1", "kind": "mail", "thread": "t2",
+          "title": "Angebot Solaranlage",
+          "body": "Wir gewähren Ihnen einen Rabatt von 10 Prozent auf die Anlage.",
+          "from": "Vertrieb <sales@wasser.example>", "to": ["anna@example.org"], "date": NOW - 400 * DAY,
+          "tags": ["inbox"] },
+        { "id": "n1", "source": "chat", "channel": "c2", "kind": "message",
+          "body": "Die Rechnung von Max ist bezahlt, das Angebot nehmen wir an.", "from": "anna", "date": NOW - 3600 },
+        { "id": "n2", "source": "chat", "channel": "c3", "kind": "message",
+          "body": "privat: Rechnung Werkstatt", "from": "anna", "date": NOW - 7200 },
+    ]}));
+    assert_eq!(put["put"], json!(4));
+    assert_eq!(engine.ask(json!({ "op": "commit" }))["docs"], json!(4));
+    engine
+}
+
+#[test]
+fn finds_words_stems_typos_and_beginnings() {
+    let mut e = filled("words");
+    // As written and by its stem, the title above the body.
+    assert_eq!(e.find(json!({ "clauses": [{ "text": "rechnungen" }], "kinds": ["mail"] })), ["m1"]);
+    // Two letters swapped.
+    assert_eq!(e.find(json!({ "clauses": [{ "text": "rehcnung" }] }))[0], "m1");
+    assert!(e.find(json!({ "clauses": [{ "text": "rehcnung" }], "fuzzy": false })).is_empty());
+    // A word still being typed.
+    assert_eq!(e.find(json!({ "clauses": [{ "text": "sola" }], "prefix": true })), ["m2"]);
+    assert!(e.find(json!({ "clauses": [{ "text": "sola" }] })).is_empty());
+    // Without diacritics.
+    assert_eq!(e.find(json!({ "clauses": [{ "field": "from", "text": "muller" }] })), ["m1"]);
+    e.close();
+}
+
+#[test]
+fn narrows_by_fields_tags_dates_and_channels() {
+    let mut e = filled("narrow");
+    assert_eq!(
+        e.find(json!({ "clauses": [{ "field": "from", "text": "max" }, { "text": "oktober" }], "tags": ["attachment"] })),
+        ["m1"]
+    );
+    assert_eq!(e.find(json!({ "clauses": [{ "field": "attachments", "text": "4711" }] })), ["m1"]);
+    assert_eq!(
+        e.find(json!({ "clauses": [{ "text": "rechnung" }, { "text": "werkstatt", "not": true }], "after": NOW - 30 * DAY })),
+        ["m1", "n1"]
+    );
+    assert_eq!(e.find(json!({ "clauses": [{ "text": "ihnen einen rabatt", "phrase": true }] })), ["m2"]);
+    assert!(e.find(json!({ "clauses": [{ "text": "rabatt ihnen", "phrase": true }] })).is_empty());
+    let open = e.find(json!({ "clauses": [{ "text": "rechnung" }] }));
+    assert!(open.contains(&"n2".to_string()));
+    let closed = e.find(json!({ "clauses": [{ "text": "rechnung" }], "not_channels": ["c3"] }));
+    assert!(!closed.contains(&"n2".to_string()));
+    assert_eq!(e.find(json!({ "clauses": [{ "text": "rechnung" }], "channels": ["c3"] })), ["n2"]);
+    // Nothing asked but conditions: the newest first.
+    assert_eq!(e.find(json!({ "clauses": [], "limit": 2 })), ["n1", "n2"]);
+    assert_eq!(e.find(json!({ "clauses": [], "sort": "date", "before": NOW - DAY })), ["m1", "m2"]);
+    e.close();
+}
+
+#[test]
+fn counts_marks_and_gives_data_back() {
+    let mut e = filled("counts");
+    let answer = e.ask(json!({ "op": "query", "now": NOW, "facets": true, "kinds": ["mail"],
+        "clauses": [{ "text": "rechnung" }] }));
+    assert_eq!(answer["total"], json!(1));
+    // The counts leave the asked kinds out, so the other kinds show what they hold.
+    assert_eq!(answer["kinds"], json!({ "mail": 1, "message": 2 }));
+    assert_eq!(answer["channels"], json!({ "c1": 1, "c2": 1, "c3": 1 }));
+    let hit = &answer["hits"][0];
+    assert_eq!(hit["data"], json!({ "href": "/m1" }));
+    assert_eq!(hit["titleMarks"], json!([[0, 8]]));
+    assert_eq!(hit["attachments"], json!(["Rechnung-4711.pdf"]));
+    let status = e.ask(json!({ "op": "status" }));
+    assert_eq!(status["sources"], json!({ "chat": 2, "email": 2 }));
+    e.close();
+}
+
+#[test]
+fn replaces_deletes_and_keeps_across_starts() {
+    let mut e = filled("writes");
+    e.ask(json!({ "op": "put", "docs": [{ "id": "n1", "source": "chat", "channel": "c2", "kind": "message",
+        "body": "ganz anderer Text", "date": NOW }] }));
+    e.ask(json!({ "op": "delete", "ids": ["m2"] }));
+    e.ask(json!({ "op": "delete", "channel": "c3" }));
+    assert_eq!(e.ask(json!({ "op": "commit" }))["docs"], json!(2));
+    assert_eq!(e.find(json!({ "clauses": [{ "text": "rechnung" }] })), ["m1"]);
+    assert_eq!(e.find(json!({ "clauses": [{ "text": "anderer" }] })), ["n1"]);
+    let dir = e.close();
+    let (mut again, hello) = Engine::open(dir);
+    assert_eq!(hello["fresh"], json!(false));
+    assert_eq!(again.find(json!({ "clauses": [{ "text": "anderer" }] })), ["n1"]);
+    assert_eq!(again.ask(json!({ "op": "clear" }))["docs"], json!(0));
+    assert!(again.ask(json!({ "op": "nonsense" }))["error"].is_string());
+    let dir = again.close();
+    let _ = std::fs::remove_dir_all(dir);
+}
