@@ -73,7 +73,7 @@ diacritics); `title` and `body` also by their German stem.
 | `limit`, `offset` | the page: at most 200 hits, 20 by default |
 | `facets` | also count the hits of each kind and channel, without the query's own `kinds` and `channels` |
 
-The answer: `{"total":n,"hits":[…],"kinds":{…},"channels":{…}}`. A hit holds the entry's fields
+The answer: `{"total":n,"hits":[…],"kinds":{…},"channels":{…}}`. A hit holds the entry's fields (`to` as one text, its parts joined by a comma)
 but its `body`, its `score`, `titleMarks` and `snippet: {text, marks}`: a piece of the body
 around what was found. Marks are `[start, end]` pairs in UTF-16 units of the text they belong to.
 
