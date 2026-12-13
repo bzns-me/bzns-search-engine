@@ -72,11 +72,14 @@ by name: what a mail calls `to` and a card calls `assignee` are named fields ali
 | `sort` | `relevance` (default) or `date`, the newest first |
 | `recency`, `now` | how much a new entry gains over an old one of the same score (default 0.5, half of it after 180 days), counted from `now` |
 | `limit`, `offset` | the page: at most 200 hits, 20 by default |
+| `piece` | `start`: a hit's piece of text is the body's beginning, as a list of mails shows a mail, with what was found in it marked; without it the piece stands around what was found |
 | `facets` | also count the hits of each kind and channel, without the query's own `kinds` and `channels` |
 
 The answer: `{"total":n,"hits":[…],"kinds":{…},"channels":{…}}`. A hit holds the entry's fields
 but its `body`, its `score`, `titleMarks` and `snippet: {text, marks}`: a piece of the body
-around what was found. Marks are `[start, end]` pairs in UTF-16 units of the text they belong to.
+around what was found, where the most of it stands together, or the body's beginning when
+nothing of it was. A word counts as found the way the query finds it: as written, by its stem,
+as a beginning while it is typed, and with one letter changed. Marks are `[start, end]` pairs in UTF-16 units of the text they belong to.
 
 Without a clause a query lists what its conditions leave, the newest first.
 

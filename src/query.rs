@@ -7,7 +7,6 @@ use tantivy::query::{
     TermQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption, Value as _};
-use tantivy::snippet::SnippetGenerator;
 use tantivy::{DocId, Score, SegmentReader, TantivyDocument, Term};
 
 use crate::index::{Engine, FOLD, STEM};
@@ -281,27 +280,39 @@ pub fn run(engine: &Engine, request: &Value) -> Result<Value, String> {
     });
     let (hits, total) = searcher.search(&query, &(top, Count)).map_err(err)?;
 
-    let mut body_snippets = SnippetGenerator::create(&searcher, &*query, f.body).map_err(err)?;
-    body_snippets.set_max_num_chars(240);
-    let title_snippets = SnippetGenerator::create(&searcher, &*query, f.title).map_err(err)?;
+    let from_start = request.get("piece").and_then(Value::as_str) == Some("start");
+    // What the query's words are found by, in a title and a text alike.
+    let fuzzy = request.get("fuzzy").and_then(Value::as_bool).unwrap_or(true);
+    let typing = request.get("prefix").and_then(Value::as_bool).unwrap_or(false);
+    let empty = vec![];
+    let clauses = request.get("clauses").and_then(Value::as_array).unwrap_or(&empty);
+    let positive = |c: &Value| !c.get("not").and_then(Value::as_bool).unwrap_or(false);
+    let last_positive = clauses.iter().rposition(positive);
+    let mut needles = vec![];
+    for (at, clause) in clauses.iter().enumerate() {
+        let field = clause.get("field").and_then(Value::as_str).unwrap_or("any");
+        if !positive(clause) || !matches!(field, "" | "any" | "title" | "body") {
+            continue;
+        }
+        let text = clause.get("text").and_then(Value::as_str).unwrap_or("");
+        let phrase = clause.get("phrase").and_then(Value::as_bool).unwrap_or(false);
+        needles.extend(crate::found::needles(
+            engine,
+            text,
+            typing && Some(at) == last_positive && !phrase,
+            fuzzy && !phrase,
+        ));
+    }
 
     let mut out = vec![];
     for (score, address) in hits {
         let doc: TantivyDocument = searcher.doc(address).map_err(err)?;
         let title = first(&doc, f.title);
         let body = first(&doc, f.body);
-        let found = body_snippets.snippet(body);
-        let snippet = if found.is_empty() {
-            let mut end = body.len().min(240);
-            while !body.is_char_boundary(end) {
-                end -= 1;
-            }
-            json!({ "text": &body[..end], "marks": [] })
-        } else {
-            json!({ "text": found.fragment(), "marks": marks(found.fragment(), found.highlighted()) })
-        };
-        let in_title = title_snippets.snippet(title);
-        let title_marks = if in_title.fragment() == title { marks(title, in_title.highlighted()) } else { vec![] };
+        let (shown, shown_marks) =
+            crate::found::piece(body, &crate::found::ranges(engine, body, &needles), 260, from_start);
+        let snippet = json!({ "text": shown, "marks": marks(&shown, &shown_marks) });
+        let title_marks = marks(title, &crate::found::ranges(engine, title, &needles));
         let data: Value = serde_json::from_str(first(&doc, f.data)).unwrap_or(Value::Null);
         let fields: Value = serde_json::from_str(first(&doc, f.fields_kept)).unwrap_or_else(|_| json!({}));
         out.push(json!({

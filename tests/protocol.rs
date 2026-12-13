@@ -199,3 +199,63 @@ fn finds_in_named_fields() {
     assert_eq!(asked["error"], json!("clause.field: a.b"));
     e.close();
 }
+
+#[test]
+fn shows_where_it_was_found_and_marks_it() {
+    let (mut e, _) = Engine::start("found");
+    let long = format!(
+        "{} Die Rechnungen für Oktober liegen bei, die Mahnung vom September ist erledigt. {}",
+        "Vorspann ohne Belang. ".repeat(40),
+        "Nachspann ohne Belang. ".repeat(40)
+    );
+    e.ask(json!({ "op": "put", "docs": [
+        { "id": "a", "source": "s", "channel": "c", "kind": "mail", "title": "Dienstplan Dezember", "body": long, "date": NOW },
+    ]}));
+    e.ask(json!({ "op": "commit" }));
+    let hit = |e: &mut Engine, request: Value| {
+        let mut request = request;
+        request["op"] = json!("query");
+        request["now"] = json!(NOW);
+        e.ask(request)["hits"][0].clone()
+    };
+    let marked = |hit: &Value, of: &str| -> Vec<String> {
+        let text: Vec<u16> = hit[of]["text"].as_str().unwrap_or("").encode_utf16().collect();
+        hit[of]["marks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| String::from_utf16(&text[m[0].as_u64().unwrap() as usize..m[1].as_u64().unwrap() as usize]).unwrap())
+            .collect()
+    };
+    // The piece stands around what was found, far into the text, and not at its beginning.
+    let found = hit(&mut e, json!({ "clauses": [{ "text": "mahnung" }] }));
+    let text = found["snippet"]["text"].as_str().unwrap();
+    assert!(text.starts_with('…') && text.ends_with('…'), "{text}");
+    assert!(text.len() < 300, "{text}");
+    assert_eq!(marked(&found, "snippet"), ["Mahnung"]);
+    // By its stem, as a beginning while it is typed, and with letters swapped.
+    assert_eq!(marked(&hit(&mut e, json!({ "clauses": [{ "text": "rechnung" }] })), "snippet"), ["Rechnungen"]);
+    assert_eq!(
+        marked(&hit(&mut e, json!({ "clauses": [{ "text": "okt" }], "prefix": true })), "snippet"),
+        ["Oktober"]
+    );
+    assert_eq!(marked(&hit(&mut e, json!({ "clauses": [{ "text": "mahnnug" }] })), "snippet"), ["Mahnung"]);
+    // Two words: the piece holds both, each marked.
+    let both = hit(&mut e, json!({ "clauses": [{ "text": "oktober september" }] }));
+    assert_eq!(marked(&both, "snippet"), ["Oktober", "September"]);
+    // In the title too, also as a beginning.
+    let title = hit(&mut e, json!({ "clauses": [{ "text": "di" }], "prefix": true }));
+    assert_eq!(title["titleMarks"], json!([[0, 10]]));
+    // Nothing of the text found (the title was): its beginning, cut.
+    let only = hit(&mut e, json!({ "clauses": [{ "text": "dienstplan" }] }));
+    let head = only["snippet"]["text"].as_str().unwrap();
+    assert!(head.starts_with("Vorspann") && head.ends_with('…'), "{head}");
+    assert_eq!(only["snippet"]["marks"], json!([]));
+    // Asked for the beginning, as a list of mails shows a mail: what was found far in is not in it.
+    let start = hit(&mut e, json!({ "clauses": [{ "text": "mahnung" }], "piece": "start" }));
+    assert!(start["snippet"]["text"].as_str().unwrap().starts_with("Vorspann"));
+    assert_eq!(start["snippet"]["marks"], json!([]));
+    let near = hit(&mut e, json!({ "clauses": [{ "text": "belang" }], "piece": "start" }));
+    assert!(marked(&near, "snippet").iter().all(|m| m == "Belang") && !marked(&near, "snippet").is_empty());
+    e.close();
+}

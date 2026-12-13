@@ -4,6 +4,7 @@
 //! output, matched by `id`. The index is a cache of what its caller holds elsewhere: it can be
 //! dropped and built again at any time.
 
+mod found;
 mod index;
 mod query;
 
